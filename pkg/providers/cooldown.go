@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -22,10 +23,20 @@ type CooldownTracker struct {
 type cooldownEntry struct {
 	ErrorCount     int
 	FailureCounts  map[FailoverReason]int
+	FirstFailure   string
+	FirstReason    FailoverReason
 	CooldownEnd    time.Time      // standard cooldown expiry
 	DisabledUntil  time.Time      // billing-specific disable expiry
 	DisabledReason FailoverReason // reason for disable (billing)
 	LastFailure    time.Time
+}
+
+// CooldownFailure describes the first real provider failure in the current
+// failure window. It is retained while the candidate is in cooldown so callers
+// can report the root cause instead of only saying that the attempt was skipped.
+type CooldownFailure struct {
+	Reason FailoverReason
+	Error  string
 }
 
 // NewCooldownTracker creates a tracker with default 24h failure window.
@@ -39,7 +50,9 @@ func NewCooldownTracker() *CooldownTracker {
 
 // MarkFailure records a failure for a provider and sets appropriate cooldown.
 // Resets error counts if last failure was more than failureWindow ago.
-func (ct *CooldownTracker) MarkFailure(provider string, reason FailoverReason) {
+// The optional cause keeps existing callers source-compatible while allowing
+// the fallback chain to retain the first actionable provider error.
+func (ct *CooldownTracker) MarkFailure(provider string, reason FailoverReason, cause ...error) {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 
@@ -50,6 +63,12 @@ func (ct *CooldownTracker) MarkFailure(provider string, reason FailoverReason) {
 	if !entry.LastFailure.IsZero() && now.Sub(entry.LastFailure) > ct.failureWindow {
 		entry.ErrorCount = 0
 		entry.FailureCounts = make(map[FailoverReason]int)
+		entry.FirstFailure = ""
+		entry.FirstReason = ""
+	}
+	if entry.FirstFailure == "" && len(cause) > 0 && cause[0] != nil {
+		entry.FirstFailure = fmt.Sprint(cause[0])
+		entry.FirstReason = reason
 	}
 
 	entry.ErrorCount++
@@ -77,9 +96,24 @@ func (ct *CooldownTracker) MarkSuccess(provider string) {
 
 	entry.ErrorCount = 0
 	entry.FailureCounts = make(map[FailoverReason]int)
+	entry.FirstFailure = ""
+	entry.FirstReason = ""
 	entry.CooldownEnd = time.Time{}
 	entry.DisabledUntil = time.Time{}
 	entry.DisabledReason = ""
+}
+
+// InitialFailure returns the first real provider failure in the current
+// failure window. The returned text is intended for diagnostics.
+func (ct *CooldownTracker) InitialFailure(provider string) (CooldownFailure, bool) {
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
+
+	entry := ct.entries[provider]
+	if entry == nil || entry.FirstFailure == "" {
+		return CooldownFailure{}, false
+	}
+	return CooldownFailure{Reason: entry.FirstReason, Error: entry.FirstFailure}, true
 }
 
 // IsAvailable returns true if the provider is not in cooldown or disabled.

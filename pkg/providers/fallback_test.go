@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -216,6 +217,49 @@ func TestFallback_AllInCooldown(t *testing.T) {
 	var exhausted *FallbackExhaustedError
 	if !errors.As(err, &exhausted) {
 		t.Fatalf("expected FallbackExhaustedError, got %T", err)
+	}
+}
+
+func TestFallback_CooldownErrorIncludesInitialFailures(t *testing.T) {
+	ct := NewCooldownTracker()
+	fc := NewFallbackChain(ct, nil)
+	candidates := []FallbackCandidate{
+		makeCandidate("openai", "gpt-5.4"),
+		makeCandidate("zhipu", "glm-4.7"),
+	}
+
+	_, err := fc.Execute(context.Background(), candidates,
+		func(_ context.Context, provider, _ string) (*LLMResponse, error) {
+			if provider == "openai" {
+				return nil, errors.New("TLS handshake failed: connection reset by peer")
+			}
+			return nil, errors.New("HTTP 401 unauthorized: no API key found")
+		})
+	if err == nil {
+		t.Fatal("expected initial execution to fail")
+	}
+
+	_, err = fc.Execute(context.Background(), candidates,
+		func(context.Context, string, string) (*LLMResponse, error) {
+			t.Fatal("providers in cooldown must not be called")
+			return nil, nil
+		})
+	if err == nil {
+		t.Fatal("expected cooldown execution to fail")
+	}
+
+	message := err.Error()
+	for _, want := range []string{
+		"openai/gpt-5.4: skipped (cooldown",
+		"initial failure (reason=network)",
+		"TLS handshake failed: connection reset by peer",
+		"zhipu/glm-4.7: skipped (cooldown",
+		"initial failure (reason=auth)",
+		"HTTP 401 unauthorized: no API key found",
+	} {
+		if !strings.Contains(message, want) {
+			t.Errorf("error missing %q:\n%s", want, message)
+		}
 	}
 }
 

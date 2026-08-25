@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestCooldown_StandardEscalation(t *testing.T) {
 	ct, current := newTestTracker(now)
 
 	// 1st error → 1 min cooldown
-	ct.MarkFailure("openai", FailoverRateLimit)
+	ct.MarkFailure("openai", FailoverRateLimit, errors.New("first rate limit"))
 	if ct.IsAvailable("openai") {
 		t.Error("should be in cooldown after 1st error")
 	}
@@ -112,7 +113,7 @@ func TestCooldown_BillingCap(t *testing.T) {
 func TestCooldown_SuccessReset(t *testing.T) {
 	ct := NewCooldownTracker()
 
-	ct.MarkFailure("openai", FailoverRateLimit)
+	ct.MarkFailure("openai", FailoverRateLimit, errors.New("first rate limit"))
 	ct.MarkFailure("openai", FailoverBilling)
 	if ct.ErrorCount("openai") != 2 {
 		t.Errorf("error count = %d, want 2", ct.ErrorCount("openai"))
@@ -130,6 +131,27 @@ func TestCooldown_SuccessReset(t *testing.T) {
 	}
 	if ct.FailureCount("openai", FailoverBilling) != 0 {
 		t.Error("billing failure count should be reset after success")
+	}
+	if _, ok := ct.InitialFailure("openai"); ok {
+		t.Error("initial failure should be reset after success")
+	}
+}
+
+func TestCooldown_PreservesFirstRealFailure(t *testing.T) {
+	ct := NewCooldownTracker()
+
+	ct.MarkFailure("openai", FailoverNetwork, errors.New("connection reset by peer"))
+	ct.MarkFailure("openai", FailoverAuth, errors.New("401 unauthorized"))
+
+	initial, ok := ct.InitialFailure("openai")
+	if !ok {
+		t.Fatal("expected initial failure")
+	}
+	if initial.Reason != FailoverNetwork {
+		t.Fatalf("reason = %q, want network", initial.Reason)
+	}
+	if initial.Error != "connection reset by peer" {
+		t.Fatalf("error = %q, want first provider error", initial.Error)
 	}
 }
 
@@ -153,6 +175,23 @@ func TestCooldown_FailureWindowReset(t *testing.T) {
 	ct.MarkFailure("openai", FailoverRateLimit)
 	if ct.ErrorCount("openai") != 1 {
 		t.Errorf("error count after window reset = %d, want 1 (reset + 1)", ct.ErrorCount("openai"))
+	}
+}
+
+func TestCooldown_FailureWindowResetsInitialFailure(t *testing.T) {
+	now := time.Now()
+	ct, current := newTestTracker(now)
+
+	ct.MarkFailure("openai", FailoverNetwork, errors.New("old network failure"))
+	*current = now.Add(25 * time.Hour)
+	ct.MarkFailure("openai", FailoverAuth, errors.New("new auth failure"))
+
+	initial, ok := ct.InitialFailure("openai")
+	if !ok {
+		t.Fatal("expected initial failure after window reset")
+	}
+	if initial.Reason != FailoverAuth || initial.Error != "new auth failure" {
+		t.Fatalf("initial failure = %#v, want new auth failure", initial)
 	}
 }
 

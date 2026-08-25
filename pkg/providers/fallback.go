@@ -154,16 +154,18 @@ func (fc *FallbackChain) ExecuteCandidate(
 		cooldownKey := candidate.StableKey()
 		if !fc.cooldown.IsAvailable(cooldownKey) {
 			remaining := fc.cooldown.CooldownRemaining(cooldownKey)
+			reason := FailoverRateLimit
+			detail := fmt.Sprintf("skipped (cooldown, %s remaining)", remaining.Round(time.Second))
+			if initial, ok := fc.cooldown.InitialFailure(cooldownKey); ok {
+				reason = initial.Reason
+				detail += fmt.Sprintf("; initial failure (reason=%s): %s", initial.Reason, initial.Error)
+			}
 			result.Attempts = append(result.Attempts, FallbackAttempt{
 				Provider: candidate.Provider,
 				Model:    candidate.Model,
 				Skipped:  true,
-				Reason:   FailoverRateLimit,
-				Error: fmt.Errorf(
-					"%s in cooldown (%s remaining)",
-					cooldownKey,
-					remaining.Round(time.Second),
-				),
+				Reason:   reason,
+				Error:    fmt.Errorf("%s", detail),
 			})
 			continue
 		}
@@ -249,7 +251,7 @@ func (fc *FallbackChain) ExecuteCandidate(
 		}
 
 		// Retriable error: mark failure and continue to next candidate.
-		fc.cooldown.MarkFailure(cooldownKey, failErr.Reason)
+		fc.cooldown.MarkFailure(cooldownKey, failErr.Reason, failErr)
 		result.Attempts = append(result.Attempts, FallbackAttempt{
 			Provider: candidate.Provider,
 			Model:    candidate.Model,
@@ -383,7 +385,11 @@ func (e *FallbackExhaustedError) Error() string {
 	sb.WriteString(fmt.Sprintf("fallback: all %d candidates failed:", len(e.Attempts)))
 	for i, a := range e.Attempts {
 		if a.Skipped {
-			sb.WriteString(fmt.Sprintf("\n  [%d] %s/%s: skipped (cooldown)", i+1, a.Provider, a.Model))
+			detail := "skipped (cooldown)"
+			if a.Error != nil {
+				detail = a.Error.Error()
+			}
+			sb.WriteString(fmt.Sprintf("\n  [%d] %s/%s: %s", i+1, a.Provider, a.Model, detail))
 		} else {
 			sb.WriteString(fmt.Sprintf("\n  [%d] %s/%s: %v (reason=%s, %s)",
 				i+1, a.Provider, a.Model, a.Error, a.Reason, a.Duration.Round(time.Millisecond)))
